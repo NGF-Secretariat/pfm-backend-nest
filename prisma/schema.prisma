@@ -411,3 +411,19 @@ model TrafficLog {
 
   @@map("traffic_logs")
 }
+
+// ---------------------------------------------------------------------------
+// Chat FAQs / Knowledge Base
+// ---------------------------------------------------------------------------
+
+model ChatFaq {
+  id        Int      @id @default(autoincrement())
+  question  String   @db.Text
+  answer    String   @db.Text
+  category  String?
+  keywords  String[] @default([])
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("chat_faqs")
+}

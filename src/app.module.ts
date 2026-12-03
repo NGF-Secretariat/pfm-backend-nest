@@ -10,6 +10,7 @@ import { BlogModule } from './blog/blog.module';
 import { AuthModule } from './auth/auth.module';
 import { UserModule } from './user/user.module';
 import { TrafficModule } from './traffic/traffic.module';
+import { ChatModule } from './chat/chat.module';
 
 @Module({
   imports: [
@@ -22,6 +23,7 @@ import { TrafficModule } from './traffic/traffic.module';
     AuthModule,
     UserModule,
     TrafficModule,
+    ChatModule,
   ],
   controllers: [AppController],
   providers: [AppService],
