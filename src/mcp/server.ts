@@ -318,15 +318,36 @@ export function createMcpServer() {
   server.registerTool(
     'chat_with_backend',
     {
-      description: 'Use the same chat logic as the existing NestJS chat endpoint.',
+      description:
+        'Search across the NGF public finance database (state comparisons, rankings, national aggregates, zones, sectors, state profiles, finance line items, blog posts, and FAQs).',
       inputSchema: {
         message: z.string().optional(),
         faqId: z.union([z.number(), z.string()]).optional(),
+        history: z
+          .array(
+            z.object({
+              role: z.enum(['user', 'assistant']),
+              content: z.string(),
+            }),
+          )
+          .optional(),
       },
     },
-    async ({ message, faqId }: { message?: string; faqId?: number | string }) => {
+    async ({
+      message,
+      faqId,
+      history,
+    }: {
+      message?: string;
+      faqId?: number | string;
+      history?: Array<{ role: 'user' | 'assistant'; content: string }>;
+    }) => {
       try {
-        const result = await chatService.getResponse(message?.trim(), faqId);
+        const result = await chatService.getResponse(
+          message?.trim(),
+          faqId,
+          history,
+        );
         return formatToolResponse(result);
       } catch (error) {
         return formatToolResponse({

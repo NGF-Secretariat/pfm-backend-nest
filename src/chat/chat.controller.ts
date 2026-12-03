@@ -118,6 +118,14 @@ export class ChatController {
       }
     }
 
+    if (Array.isArray(body.history) && body.history.length > 0) {
+      return this.chatService.getResponse(
+        trimmedMessage,
+        body.faqId,
+        body.history,
+      );
+    }
+
     return this.chatService.getResponse(trimmedMessage, body.faqId);
   }
 

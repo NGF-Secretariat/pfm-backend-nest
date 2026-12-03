@@ -80,7 +80,7 @@ export class McpBridgeService implements OnModuleDestroy {
 
     // Direct FAQ / option click: answer directly via MCP without spending AI quota
     if (faqId !== undefined && faqId !== null) {
-      return this.callChatWithBackendTool(message, faqId);
+      return this.callChatWithBackendTool(message, faqId, options?.history);
     }
 
     // Free-text message: use free multi-provider AI + live MCP tools when configured
@@ -111,7 +111,7 @@ export class McpBridgeService implements OnModuleDestroy {
       }
     }
 
-    return this.callChatWithBackendTool(message, faqId);
+    return this.callChatWithBackendTool(message, faqId, options?.history);
   }
 
   private async getPublicTools(): Promise<AiToolDefinition[]> {
@@ -161,10 +161,12 @@ export class McpBridgeService implements OnModuleDestroy {
   private async callChatWithBackendTool(
     message?: string,
     faqId?: number | string,
+    history?: ChatHistoryItem[],
   ) {
     const payload = {
       ...(message ? { message } : {}),
       ...(faqId !== undefined ? { faqId } : {}),
+      ...(Array.isArray(history) && history.length > 0 ? { history } : {}),
     };
 
     this.logger.log(

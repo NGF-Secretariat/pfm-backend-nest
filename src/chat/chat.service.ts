@@ -1,5 +1,13 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import type { ChatHistoryItem } from './ai-provider.service';
+import {
+  buildGroupExplorerUrl,
+  buildStateExplorerUrl,
+  DbSearchEngine,
+  formatNairaShort,
+  trimToCompleteSentences,
+} from './db-search.engine';
 
 export interface ChatOption {
   id: number | string;
@@ -7,9 +15,31 @@ export interface ChatOption {
   category?: string | null;
 }
 
+export interface ChatDeepLink {
+  label: string;
+  href: string;
+}
+
+export interface ChatChartItem {
+  label: string;
+  value: number;
+  formattedValue?: string;
+  secondaryValue?: number;
+  secondaryFormattedValue?: string;
+}
+
+export interface ChatChartData {
+  title: string;
+  primaryLabel?: string;
+  secondaryLabel?: string;
+  items: ChatChartItem[];
+}
+
 export interface ChatResponseDto {
   reply: string;
   options?: ChatOption[];
+  links?: ChatDeepLink[];
+  chart?: ChatChartData;
   selectedFaq?: {
     id: number | string;
     question: string;
@@ -30,7 +60,11 @@ export type ChatIntent = {
 
 @Injectable()
 export class ChatService {
-  constructor(private readonly prisma: PrismaService) {}
+  private readonly dbSearch: DbSearchEngine;
+
+  constructor(private readonly prisma: PrismaService) {
+    this.dbSearch = new DbSearchEngine(prisma);
+  }
 
   private readonly states = [
     'Abia',
@@ -130,11 +164,11 @@ export class ChatService {
     let short = '';
     const abs = Math.abs(amount);
     if (abs >= 1e12) {
-      short = ` (~₦${(amount / 1e12).toFixed(2)} Trillion)`;
+      short = ` (₦${(amount / 1e12).toFixed(2)} Trillion)`;
     } else if (abs >= 1e9) {
-      short = ` (~₦${(amount / 1e9).toFixed(2)} Billion)`;
+      short = ` (₦${(amount / 1e9).toFixed(2)} Billion)`;
     } else if (abs >= 1e6) {
-      short = ` (~₦${(amount / 1e6).toFixed(2)} Million)`;
+      short = ` (₦${(amount / 1e6).toFixed(2)} Million)`;
     }
 
     return `${formattedFull}${short}`;
@@ -385,7 +419,7 @@ export class ChatService {
     const details = rows
       .map(
         (row) =>
-          `• ${row.year}: Budget ${this.formatNaira(row.budget)} | Actual ${this.formatNaira(row.actual)} | Budget Performance ${row.executionRate === 'N/A' ? 'N/A' : `${row.executionRate}%`}`,
+          `- **${row.year}:** Budget ${this.formatNaira(row.budget)} | Actual ${this.formatNaira(row.actual)} | Budget Performance ${row.executionRate === 'N/A' ? 'N/A' : `${row.executionRate}%`}`,
       )
       .join('\n');
 
@@ -394,8 +428,43 @@ export class ChatService {
       details +
       `\n\nThis compares actual expenditure against the approved budget for each year in the selected period.`;
 
+    const latestRangeYear = recentYears[recentYears.length - 1];
+    const chartItems = rows
+      .map((row) => ({
+        label: String(row.year),
+        value: row.actual ?? 0,
+        formattedValue: formatNairaShort(row.actual),
+        secondaryValue: row.budget ?? undefined,
+        secondaryFormattedValue:
+          row.budget !== null ? formatNairaShort(row.budget) : undefined,
+      }))
+      .filter((item) => item.value > 0 || (item.secondaryValue ?? 0) > 0);
+
     return {
       reply,
+      chart:
+        chartItems.length > 0
+          ? {
+              title: `${stateTitle} State — Multi-Year Budget vs Actual`,
+              primaryLabel: 'Actual Exp.',
+              secondaryLabel: 'Budget Exp.',
+              items: chartItems,
+            }
+          : undefined,
+      links: [
+        {
+          label: `Open ${stateTitle} in State Explorer`,
+          href: buildStateExplorerUrl(state.name, state.profile?.slug),
+        },
+        {
+          label: `View in Group Explorer (${latestRangeYear})`,
+          href: buildGroupExplorerUrl({
+            year: latestRangeYear,
+            states: [state.name],
+            type: 'actual',
+          }),
+        },
+      ],
       selectedFaq: {
         id: `state:${stateId}:years:${recentYears.join('-')}:budget_performance`,
         question: `${stateTitle} State — Budget Performance Over the Last ${recentYears.length} Years`,
@@ -433,6 +502,60 @@ export class ChatService {
     const stateTitle =
       state.name.charAt(0).toUpperCase() + state.name.slice(1).toLowerCase();
 
+    const stateLinks: ChatDeepLink[] = [
+      {
+        label: `Open ${stateTitle} in State Explorer`,
+        href: buildStateExplorerUrl(state.name, state.profile?.slug),
+      },
+      {
+        label: `View in Group Explorer (${year})`,
+        href: buildGroupExplorerUrl({
+          year,
+          states: [state.name],
+          type: metric === 'budget_expenditure' ? 'budget' : 'actual',
+        }),
+      },
+    ];
+
+    const summaryChartItems: ChatChartItem[] = [
+      ...(data.budgetExpenditure !== null
+        ? [
+            {
+              label: 'Budget Exp.',
+              value: data.budgetExpenditure,
+              formattedValue: formatNairaShort(data.budgetExpenditure),
+            },
+          ]
+        : []),
+      ...(data.actualExpenditure !== null
+        ? [
+            {
+              label: 'Actual Exp.',
+              value: data.actualExpenditure,
+              formattedValue: formatNairaShort(data.actualExpenditure),
+            },
+          ]
+        : []),
+      ...(data.actualRevenue !== null
+        ? [
+            {
+              label: 'Actual Rev.',
+              value: data.actualRevenue,
+              formattedValue: formatNairaShort(data.actualRevenue),
+            },
+          ]
+        : []),
+    ];
+
+    const stateChart: ChatChartData | undefined =
+      summaryChartItems.length >= 2
+        ? {
+            title: `${stateTitle} State (${year}) Overview`,
+            primaryLabel: 'Amount',
+            items: summaryChartItems,
+          }
+        : undefined;
+
     // 1. Budgeted vs Actual Expenditure Comparison
     if (metric === 'expenditure_comparison' || metric === 'expenditure') {
       let executionRateStr = '';
@@ -445,20 +568,22 @@ export class ChatService {
           (data.actualExpenditure / data.budgetExpenditure) *
           100
         ).toFixed(2);
-        executionRateStr = `\n• Budget Performance (Execution Rate): ${rate}%`;
+        executionRateStr = `\n- **Budget Performance (Execution Rate):** ${rate}%`;
       }
 
       const reply =
-        `📊 ${stateTitle} State — Expenditure Details for Year ${year}:\n\n` +
-        `• Budgeted Expenditure: ${this.formatNaira(data.budgetExpenditure)}\n` +
-        `• Actual Expenditure: ${this.formatNaira(data.actualExpenditure)}` +
+        `### 📊 ${stateTitle} State — Expenditure Details (${year})\n\n` +
+        `- **Budgeted Expenditure:** ${this.formatNaira(data.budgetExpenditure)}\n` +
+        `- **Actual Expenditure:** ${this.formatNaira(data.actualExpenditure)}` +
         executionRateStr +
-        `\n\nAdditional Verified Figures (${year}):\n` +
-        `• Actual Revenue: ${this.formatNaira(data.actualRevenue)}\n\n` +
+        `\n\n**Additional Verified Figures (${year}):**\n\n` +
+        `- **Actual Revenue:** ${this.formatNaira(data.actualRevenue)}\n\n` +
         `Data source: NGF Public Financial Management Portal (verified state records).`;
 
       return {
         reply,
+        chart: stateChart,
+        links: stateLinks,
         selectedFaq: {
           id: `state:${stateId}:year:${year}:expenditure_comparison`,
           question: `${stateTitle} State (${year}) - Budgeted vs Actual Expenditure`,
@@ -483,12 +608,13 @@ export class ChatService {
     // 2. Budgeted Expenditure Only
     if (metric === 'budget_expenditure') {
       const reply =
-        `📊 ${stateTitle} State — Budgeted Expenditure for Year ${year}:\n\n` +
-        `• Budgeted Expenditure: ${this.formatNaira(data.budgetExpenditure)}\n\n` +
+        `### 📊 ${stateTitle} State — Budgeted Expenditure (${year})\n\n` +
+        `- **Budgeted Expenditure:** ${this.formatNaira(data.budgetExpenditure)}\n\n` +
         `Source: Approved State Appropriation Budget on the NGF portal.`;
 
       return {
         reply,
+        links: stateLinks,
         selectedFaq: {
           id: `state:${stateId}:year:${year}:budget_expenditure`,
           question: `${stateTitle} State (${year}) - Budgeted Expenditure`,
@@ -513,12 +639,13 @@ export class ChatService {
     // 3. Actual Expenditure Only
     if (metric === 'actual_expenditure') {
       const reply =
-        `📊 ${stateTitle} State — Actual Expenditure for Year ${year}:\n\n` +
-        `• Actual Expenditure: ${this.formatNaira(data.actualExpenditure)}\n\n` +
+        `### 📊 ${stateTitle} State — Actual Expenditure (${year})\n\n` +
+        `- **Actual Expenditure:** ${this.formatNaira(data.actualExpenditure)}\n\n` +
         `Source: Audited Financial Statements on the NGF portal.`;
 
       return {
         reply,
+        links: stateLinks,
         selectedFaq: {
           id: `state:${stateId}:year:${year}:actual_expenditure`,
           question: `${stateTitle} State (${year}) - Actual Expenditure`,
@@ -543,12 +670,13 @@ export class ChatService {
     // 4. Actual Revenue
     if (metric === 'actual_revenue') {
       const reply =
-        `📊 ${stateTitle} State — Actual Revenue for Year ${year}:\n\n` +
-        `• Actual Revenue: ${this.formatNaira(data.actualRevenue)}\n\n` +
+        `### 📊 ${stateTitle} State — Actual Revenue (${year})\n\n` +
+        `- **Actual Revenue:** ${this.formatNaira(data.actualRevenue)}\n\n` +
         `Source: Audited Public Finance Records on the NGF portal.`;
 
       return {
         reply,
+        links: stateLinks,
         selectedFaq: {
           id: `state:${stateId}:year:${year}:actual_revenue`,
           question: `${stateTitle} State (${year}) - Actual Revenue`,
@@ -566,18 +694,24 @@ export class ChatService {
     }
 
     // 5. Complete Financial Summary
+    const aboutSummary = state.profile?.about
+      ? trimToCompleteSentences(state.profile.about, 320)
+      : '';
+
     const reply =
-      `📊 ${stateTitle} State — Complete Financial Summary (${year}):\n\n` +
-      `• Budgeted Expenditure: ${this.formatNaira(data.budgetExpenditure)}\n` +
-      `• Actual Expenditure: ${this.formatNaira(data.actualExpenditure)}\n` +
-      `• Actual Revenue: ${this.formatNaira(data.actualRevenue)}\n` +
-      (state.profile?.about
-        ? `\nAbout ${stateTitle} State:\n${state.profile.about.slice(0, 220)}...\n`
+      `### 📊 ${stateTitle} State — Complete Financial Summary (${year})\n\n` +
+      `- **Budgeted Expenditure:** ${this.formatNaira(data.budgetExpenditure)}\n` +
+      `- **Actual Expenditure:** ${this.formatNaira(data.actualExpenditure)}\n` +
+      `- **Actual Revenue:** ${this.formatNaira(data.actualRevenue)}` +
+      (aboutSummary
+        ? `\n\n**About ${stateTitle} State:**\n\n${aboutSummary}`
         : '') +
-      `\nExplore interactive charts at https://www.publicfinance.ngf.org.ng/state-explorer`;
+      `\n\nExplore interactive charts on the [NGF State Explorer](https://www.publicfinance.ngf.org.ng/state-explorer).`;
 
     return {
       reply,
+      chart: stateChart,
+      links: stateLinks,
       selectedFaq: {
         id: `state:${stateId}:year:${year}:summary`,
         question: `${stateTitle} State (${year}) - Complete Financial Summary`,
@@ -626,6 +760,14 @@ export class ChatService {
         const year = parseInt(match[2], 10);
         const metric = match[3];
         return this.handleStateMetricSelection(stateId, year, metric);
+      }
+    }
+
+    // 1b. Composite keys from DbSearchEngine (blog:<slug>, profile:<stateId>, zone:<id>:<year>, national:<year>)
+    if (typeof faqId === 'string') {
+      const compositeResult = await this.dbSearch.handleCompositeSelection(faqId);
+      if (compositeResult) {
+        return compositeResult;
       }
     }
 
@@ -692,6 +834,7 @@ export class ChatService {
   async getResponse(
     message?: string,
     faqId?: number | string,
+    history?: ChatHistoryItem[],
   ): Promise<ChatResponseDto> {
     // 1. Explicit selection by ID / composite key
     if (faqId !== undefined && faqId !== null) {
@@ -726,20 +869,97 @@ export class ChatService {
       return this.getSuggestions();
     }
 
-    // 4. CHECK PRISMA STATE FINANCIAL DATA:
-    // Detect if a Nigerian state is mentioned
-    const detectedState = this.detectState(text);
+    const detectedStates = this.dbSearch.detectStates(trimmed);
+    const explicitYear = this.dbSearch.detectYear(trimmed);
+    const detectedZone = this.dbSearch.detectZone(trimmed);
+    const { lastState, lastYear } =
+      this.dbSearch.extractContextFromHistory(history);
+
+    // 4a. MULTI-STATE COMPARISON (e.g. "Compare Lagos and Kano in 2023")
+    if (detectedStates.length >= 2) {
+      const comparison = await this.dbSearch.handleStateComparison(
+        detectedStates,
+        explicitYear ?? lastYear,
+      );
+      if (comparison) {
+        return comparison;
+      }
+    }
+
+    // 4b. RANKINGS / TOP & BOTTOM STATES (when no specific state is named)
+    if (detectedStates.length === 0) {
+      const ranking = await this.dbSearch.handleRankings(text, explicitYear);
+      if (ranking) {
+        return ranking;
+      }
+
+      // 4c. NATIONAL AGGREGATES (Nigeria overall revenue & expenditure)
+      if (
+        /\b(national|nigeria|all\s+states|federation|aggregate|overall\s+budget|total\s+country)\b/i.test(
+          text,
+        ) &&
+        !this.dbSearch.isBlogQuery(text)
+      ) {
+        const national = await this.dbSearch.handleNationalAggregate(explicitYear);
+        if (national) {
+          return national;
+        }
+      }
+
+      // 4d. GEO-POLITICAL ZONE BREAKDOWN
+      if (detectedZone) {
+        const zoneRes = await this.dbSearch.handleZoneQuery(
+          detectedZone,
+          explicitYear,
+        );
+        if (zoneRes) {
+          return zoneRes;
+        }
+      }
+
+      // 4e. SECTOR / FUNCTION & PROGRAMME EXPENDITURE
+      const sectorRes = await this.dbSearch.handleSectorOrProgrammeQuery(
+        text,
+        explicitYear,
+      );
+      if (sectorRes) {
+        return sectorRes;
+      }
+
+      // 4f. BLOG POSTS / ARTICLES
+      if (this.dbSearch.isBlogQuery(text)) {
+        const blogRes = await this.dbSearch.searchBlogPosts(text);
+        if (blogRes) {
+          return blogRes;
+        }
+      }
+    }
+
+    // 4g. SINGLE-STATE FINANCIAL & PROFILE QUERIES
+    // Also inherit the previously discussed state on short follow-ups like
+    // "What about 2024?", "What is its population?", or "Show actual revenue".
+    const looksLikeFollowUp =
+      detectedStates.length === 0 &&
+      Boolean(lastState) &&
+      (Boolean(explicitYear) ||
+        /\b(it|its|their|that\s+state|what\s+about|how\s+about|and\s+for)\b/i.test(
+          text,
+        ));
+
+    const detectedState =
+      detectedStates[0] ?? (looksLikeFollowUp ? lastState : null);
+
     if (detectedState) {
       const state = await this.prisma.state.findFirst({
         where: { name: { equals: detectedState, mode: 'insensitive' } },
-        include: { profile: true },
+        include: { profile: true, zone: true },
       });
 
       if (state) {
-        const detectedYear = this.detectYear(text) || 2022; // default to 2022 if not specified or available
         const stateTitle =
           state.name.charAt(0).toUpperCase() + state.name.slice(1).toLowerCase();
 
+        // Multi-year budget performance (e.g. "Lagos budget performance over the last 3 years")
         if (
           this.isBudgetPerformanceQuestion(text) &&
           this.detectYearRange(text) !== null
@@ -751,10 +971,39 @@ export class ChatService {
           );
         }
 
-        // Check if user selected or typed one of the exact option titles
+        // State profile & demographics (population, GDP, HDI, area, website, about)
+        if (
+          this.dbSearch.isProfileOrDemographicsQuestion(text) &&
+          !/\b(budgeted\s+vs\s+actual|actual\s+expenditure|budgeted\s+expenditure|actual\s+revenue)\b/i.test(
+            text,
+          )
+        ) {
+          return this.dbSearch.handleStateProfile(state, explicitYear);
+        }
+
+        // Specific finance line-item lookup (IGR, FAAC, VAT, capital, recurrent, personnel, debt, etc.)
+        const lineItemResult = await this.dbSearch.handleStateLineItemSearch(
+          state,
+          text,
+          explicitYear,
+        );
+        if (lineItemResult) {
+          return lineItemResult;
+        }
+
+        const detectedYear =
+          explicitYear ??
+          (looksLikeFollowUp ? lastYear : null) ??
+          (await this.dbSearch.resolveLatestYear('actualExpenditure', {
+            stateId: state.id,
+          })) ??
+          2022;
+
+        // Direct metric answers when the user clearly asked for a specific figure
         if (
           text.includes('budgeted vs actual expenditure') ||
-          text.includes('compare budgeted vs actual')
+          text.includes('compare budgeted vs actual') ||
+          this.isBudgetPerformanceQuestion(text)
         ) {
           return this.handleStateMetricSelection(
             state.id,
@@ -764,7 +1013,9 @@ export class ChatService {
         }
         if (
           text === `${stateTitle.toLowerCase()} state (${detectedYear}) - budgeted expenditure` ||
-          text.endsWith('budgeted expenditure')
+          /\b(budgeted\s+expenditure|approved\s+budget|original\s+budget)\b/i.test(
+            text,
+          )
         ) {
           return this.handleStateMetricSelection(
             state.id,
@@ -774,7 +1025,9 @@ export class ChatService {
         }
         if (
           text === `${stateTitle.toLowerCase()} state (${detectedYear}) - actual expenditure` ||
-          text.endsWith('actual expenditure')
+          /\b(actual\s+expenditure|total\s+expenditure|total\s+spending)\b/i.test(
+            text,
+          )
         ) {
           return this.handleStateMetricSelection(
             state.id,
@@ -784,7 +1037,7 @@ export class ChatService {
         }
         if (
           text === `${stateTitle.toLowerCase()} state (${detectedYear}) - actual revenue` ||
-          text.endsWith('actual revenue')
+          /\b(actual\s+revenue|total\s+revenue|revenue)\b/i.test(text)
         ) {
           return this.handleStateMetricSelection(
             state.id,
@@ -793,7 +1046,8 @@ export class ChatService {
           );
         }
         if (
-          text === `${stateTitle.toLowerCase()} state (${detectedYear}) - full financial summary`
+          text === `${stateTitle.toLowerCase()} state (${detectedYear}) - full financial summary` ||
+          /\b(summary|financial\s+summary)\b/i.test(text)
         ) {
           return this.handleStateMetricSelection(
             state.id,
@@ -825,9 +1079,9 @@ export class ChatService {
             category: 'Finance',
           },
           {
-            id: `state:${state.id}:year:${detectedYear}:summary`,
-            label: `${stateTitle} State (${detectedYear}) — Full Financial Summary`,
-            category: 'Finance',
+            id: `profile:${state.id}`,
+            label: `${stateTitle} State — Profile, Population & GDP`,
+            category: 'Profile',
           },
         ];
 
@@ -837,9 +1091,9 @@ export class ChatService {
 
         return {
           reply:
-            `I found financial records in our database for ${stateTitle} State in ${detectedYear}:\n\n` +
+            `I found records in our database for **${stateTitle} State (${detectedYear})**:\n\n` +
             `${numberedList}\n\n` +
-            `Please select one to view the full answer:`,
+            `Select an option below to view the full details:`,
           options,
         };
       }
@@ -921,21 +1175,30 @@ export class ChatService {
       }
     }
 
-    // 6. Fallback if no matches found
+    // 6. Cross-database fallback (comb BlogPost & PublicFinanceItem before giving up)
+    const crossDbMatch = await this.dbSearch.crossDatabaseFallback(trimmed);
+    if (crossDbMatch) {
+      return crossDbMatch;
+    }
+
+    // 7. Fallback if no matches found
     const defaultOptions = faqs.slice(0, 4).map((f) => ({
       id: f.id,
       label: f.question,
       category: f.category,
     }));
 
-    const fallbackNumberedList = defaultOptions
-      .map((opt, idx) => `${idx + 1}. ${opt.label}`)
-      .join('\n');
-
     return {
       reply:
-        `I couldn't find an exact match for "${trimmed}". Here are some topics you can explore:\n\n` +
-        `${fallbackNumberedList}\n\nPlease select one to view the full answer:`,
+        `I couldn't find an exact match for "${trimmed}".\n\n` +
+        `**Try asking things like:**\n` +
+        `- *"Compare Lagos and Kano in 2023"*\n` +
+        `- *"Top 5 states by actual revenue in 2023"*\n` +
+        `- *"National aggregate expenditure"*\n` +
+        `- *"South West states budget"*\n` +
+        `- *"Health and education spending"*\n` +
+        `- *"Lagos population and GDP"* or *"Latest blog articles"*\n\n` +
+        `Or pick a topic below:`,
       options: defaultOptions,
     };
   }
